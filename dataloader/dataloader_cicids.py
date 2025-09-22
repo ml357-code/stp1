@@ -1,193 +1,178 @@
-# dataloader_cicids.py
-import os, glob, pickle, shutil
+import os, json, glob
 import numpy as np
 import pandas as pd
 import torch
 from torch.utils.data import Dataset
-from sklearn.utils import shuffle as sk_shuffle
-from preprocessing import get_labels, text_to_int, data_scaler
 
-EXPECTED_NUM_CLASSES = 5
+# 关键字规则（先映射到5类，再合并为二分类）
+DOS_KEYS   = {'dos','ddos','hulk','goldeneye','slowloris','slowhttptest','udpstorm','apache2'}
+PROBE_KEYS = {'portscan','ipsweep','nmap','satan','probe','scan'}
+R2L_KEYS   = {'ftp-patator','ssh-patator','brute force','bruteforce','web attack – brute force','web attack – xss','web attack – sql injection','xss','sql injection','sqlinjection','injection'}
+U2R_KEYS   = {'heartbleed','infiltration'}
+BENIGN_KEYS= {'benign','normal'}
 
-# 建议在 main.py 用 --dataset_dir 传入你的 MachineLearningCVE 目录
-CICIDS_DROP_COLS = {
-    # 明显的标识/时间/IP 等非通用特征列（存在就丢弃）
-    'flowid','flow id',
-    'sourceip','srcip','dstip','destinationip',
-    'sourceport','srcport','destinationport','dstport',
-    'timestamp','simillarhttp'
-}
+_RAW_CACHE = {}  # dataset_dir -> {X,y}
+
+def _find_csvs_recursive(root_dir):
+    pats = [os.path.join(root_dir,'**','*.csv'),
+            os.path.join(root_dir,'**','*.CSV'),
+            os.path.join(root_dir,'**','*.csv.gz'),
+            os.path.join(root_dir,'**','*.CSV.gz')]
+    files = []
+    for p in pats:
+        files.extend(glob.glob(p, recursive=True))
+    return sorted(list({os.path.abspath(x) for x in files}))
+
+def _read_csv_robust(path):
+    for enc in ['utf-8','latin1']:
+        try:
+            df = pd.read_csv(path, low_memory=False, on_bad_lines='skip', encoding=enc)
+            return df
+        except TypeError:
+            try:
+                df = pd.read_csv(path, low_memory=False, encoding=enc, error_bad_lines=False, warn_bad_lines=False)
+                return df
+            except Exception:
+                pass
+        except Exception:
+            pass
+    raise RuntimeError(f'Failed to read: {path}')
+
+def load_all_csvs(dataset_loc, quiet=True):
+    root = os.path.abspath(dataset_loc)
+    if not os.path.isdir(root): raise FileNotFoundError(root)
+    if root in _RAW_CACHE: return _RAW_CACHE[root]
+    paths = _find_csvs_recursive(root)
+    if not paths: raise RuntimeError('No CSV found.')
+    dfs = []
+    for p in paths:
+        try:
+            df = _read_csv_robust(p)
+            if 'Label' not in df.columns:
+                cand = [c for c in df.columns if c.strip().lower()=='label']
+                if cand: df = df.rename(columns={cand[0]:'Label'})
+            if 'Label' in df.columns: dfs.append(df)
+        except Exception:
+            if not quiet:
+                print(f'[WARN] read_csv failed: {p}')
+    if not dfs: raise RuntimeError('No valid CSVs loaded.')
+    df = pd.concat(dfs, ignore_index=True)
+
+    # 数值化 + 归一化
+    for c in df.columns:
+        if c=='Label': continue
+        if not np.issubdtype(df[c].dtype, np.number):
+            df[c] = pd.to_numeric(df[c], errors='coerce')
+    df.replace([np.inf,-np.inf], np.nan, inplace=True)
+    df.fillna(0, inplace=True)
+    nunique = df.nunique()
+    keep = [c for c in df.columns if c=='Label' or nunique[c]>1]
+    df = df[keep]
+    feat_cols = [c for c in df.columns if c!='Label']
+    if feat_cols:
+        minv = df[feat_cols].min()
+        maxv = df[feat_cols].max()
+        span = (maxv - minv).replace(0,1.0)
+        df[feat_cols] = (df[feat_cols]-minv)/span
+
+    # 5 -> 二分类
+    lab = df['Label'].astype(str).str.strip().str.lower().values
+    y5 = np.empty(len(df), dtype=np.int64)
+    for i,s in enumerate(lab):
+        if any(k in s for k in BENIGN_KEYS): y5[i]=0
+        elif any(k in s for k in DOS_KEYS):  y5[i]=1
+        elif any(k in s for k in PROBE_KEYS):y5[i]=4
+        elif any(k in s for k in R2L_KEYS):  y5[i]=3
+        elif any(k in s for k in U2R_KEYS):  y5[i]=2
+        elif 'bot' in s: y5[i]=3
+        elif 'web attack' in s: y5[i]=3
+        elif 'patator' in s: y5[i]=3
+        else: y5[i]=0  # 兜底当作 Benign
+    y = (y5 != 0).astype(np.int64)  # 0/1
+    X = df[feat_cols].astype(np.float32).values
+    _RAW_CACHE[root] = {'X':X, 'y':y}
+    return _RAW_CACHE[root]
+
+def _dirichlet_partition_allcover(y, n_devices=11, alpha=0.3, seed=42):
+    rng = np.random.RandomState(seed)
+    idx0 = np.where(y==0)[0].tolist()
+    idx1 = np.where(y==1)[0].tolist()
+    rng.shuffle(idx0); rng.shuffle(idx1)
+    buckets = {str(d): [] for d in range(n_devices)}
+    for cls_idx in [idx0, idx1]:
+        w = rng.dirichlet(alpha*np.ones(n_devices))
+        cuts = (np.cumsum(w)*len(cls_idx)).astype(int)
+        starts = np.concatenate([[0], cuts[:-1]])
+        for d in range(n_devices):
+            part = cls_idx[starts[d]:cuts[d]]
+            buckets[str(d)].extend(part)
+    return buckets
+
+def _split_8_1_1(indices, seed):
+    rng = np.random.RandomState(seed)
+    arr = np.array(indices, dtype=int); rng.shuffle(arr)
+    n = len(arr); n_tr = int(0.8*n); n_va = int(0.1*n)
+    return {'train':arr[:n_tr].tolist(), 'val':arr[n_tr:n_tr+n_va].tolist(), 'test':arr[n_tr+n_va:].tolist()}
+
+def _repair_each_split_min2(y, split_idx_dict, min_per_class=10):
+    for split in ['train','val','test']:
+        idx = split_idx_dict[split]
+        ys  = y[idx] if len(idx)>0 else np.array([], dtype=int)
+        for c in [0,1]:
+            need = max(0, min_per_class - int(np.sum(ys==c)))
+            if need>0:
+                # 从其它 split 借；不够再重复采样少量
+                others = []
+                for sp2 in ['train','val','test']:
+                    if sp2==split: continue
+                    idx2 = split_idx_dict[sp2]
+                    cand = [j for j in idx2 if y[j]==c]
+                    take = cand[:need]; need -= len(take)
+                    split_idx_dict[sp2] = [j for j in idx2 if j not in take]
+                    others.extend(take)
+                    if need<=0: break
+                idx.extend(others)
+                if need>0 and len(others)>0:
+                    rep = np.random.choice(others, size=need, replace=True).tolist()
+                    idx.extend(rep)
+        split_idx_dict[split] = idx
 
 class dataset_cicids(Dataset):
-    def __init__(self, device, path='datasets/', dataset_loc='datasets/raw',
-                 train=False, val=False, test=False,
-                 bootstrap=False, synthetic=False, separate_nodes=False):
-        self.device = device
-        self.dataset_loc = dataset_loc
-        self.separate_nodes = separate_nodes
-        self.n_devices = 11 if separate_nodes else 5
+    def __init__(self, device=0, train=False, val=False, test=False,
+                 dataset_loc='MachineLearningCVE',
+                 partition_mode='random_multi',
+                 n_devices=11, alpha=0.3, seed=42, binary=True,
+                 quiet=True):
+        assert (train + val + test) == 1, 'one of train/val/test must be True'
+        self.split = 'train' if train else ('val' if val else 'test')
+        self.device_id = int(device)
+        self.dataset_loc = os.path.abspath(dataset_loc)
+        self.n_devices = n_devices
+        self.alpha = alpha
+        self.seed = seed
+        self.quiet = quiet
 
-        # 给缓存一个“版本”前缀，避免旧缓存污染
-        base = os.path.join(path, 'v2_normal')
-        if separate_nodes:
-            base = os.path.join(path, 'v2_separate_nodes')
-        os.makedirs(base, exist_ok=True)
-        self.base = base
-        self.mode = 'train' if train else ('val' if val else 'test')
+        data = load_all_csvs(self.dataset_loc, quiet=quiet)
+        X_all, y_all = data['X'], data['y']
 
-        # 生成或读取缓存
-        if not os.path.exists(self._ds_fp(self.device)):
-            self._build_datasets()
+        plan_path = os.path.join(self.dataset_loc, f'partition_bin2_D{n_devices}_a{alpha}_s{seed}.json')
+        if os.path.exists(plan_path):
+            with open(plan_path,'r') as f: plan = json.load(f)
+        else:
+            buckets = _dirichlet_partition_allcover(y_all, n_devices=n_devices, alpha=alpha, seed=seed)
+            splits = {}
+            for d in range(n_devices):
+                sdict = _split_8_1_1(buckets[str(d)], seed+13+d)
+                _repair_each_split_min2(y_all, sdict, min_per_class=10)
+                splits[str(d)] = sdict
+            plan = {'splits':splits, 'meta':{'n_devices':n_devices,'alpha':alpha,'seed':seed}}
+            with open(plan_path,'w') as f: json.dump(plan, f)
+            # quiet 模式不打印
 
-        if not os.path.exists(self._split_fp(self.device, self.mode)):
-            self._create_splits(self.device)
+        idxs = plan['splits'][str(self.device_id)][self.split]
+        self.X = torch.from_numpy(X_all[idxs])
+        self.labels = y_all[idxs].tolist()
+        # quiet 模式不打印 present/total
 
-        a = self._load_split_with_self_heal(self.device, self.mode)
-        self.data, self.labels, self.classes = a['dataset'], a['labels'], a['classes']
-
-    # ---------- 路径 ----------
-    def _dev_dir(self, dev): return os.path.join(self.base, f'device_{dev}')
-    def _ds_fp(self, dev):   return os.path.join(self.base, f'dataset_{dev}.pkl')
-    def _split_fp(self, dev, mode): return os.path.join(self._dev_dir(dev), f'dataset_{mode}.pkl')
-
-    # ---------- 读取 & 清洗 ----------
-    def _read_all_csvs(self):
-        files = glob.glob(os.path.join(self.dataset_loc, '*.csv'))
-        if not files:
-            raise FileNotFoundError(f'No CSVs under: {self.dataset_loc}')
-        dfs = []
-        for f in files:
-            df = pd.read_csv(f, low_memory=False)
-            dfs.append(df)
-        df = pd.concat(dfs, ignore_index=True)
-        # 列名统一：去空格、小写
-        df.columns = [c.strip() for c in df.columns]
-        return df
-
-    @staticmethod
-    def _normalize_colnames(df: pd.DataFrame):
-        # 小写 + 去空格 + 去斜杠/破折号，便于匹配/丢弃
-        norm = {c: c.strip().lower().replace('/', '').replace('-', '').replace(' ', '') for c in df.columns}
-        return df.rename(columns=norm), list(norm.values())
-
-    def _find_label_col(self, df: pd.DataFrame) -> str:
-        # 常见列名
-        for name in ['label','attack','attacklabel','attackcategory','category','class','target']:
-            if name in df.columns:
-                return name
-        # 内容兜底：找包含 BENIGN/攻击词的列
-        keywords = ('benign','ddos','dos','portscan','web','patator','infiltration','bot','xss','sql','brute')
-        for c in df.columns:
-            s = df[c].astype(str).str.lower()
-            if s.isin(keywords).any() or s.str.contains('|'.join(keywords), na=False).any():
-                return c
-        raise ValueError(f'Cannot find label column. Columns sample: {df.columns[:12]}')
-
-    def _clean_numeric(self, X: pd.DataFrame) -> pd.DataFrame:
-        # 1) 先把字符串 "Infinity"/"NaN"/"nan" 变成真正的 NaN
-        X = X.replace([np.inf, -np.inf, 'Infinity', 'infinity', 'NaN', 'nan', 'INF', 'inf'], np.nan)
-        # 2) 尝试把能转数值的列全部变为浮点
-        for col in X.columns:
-            if X[col].dtype == 'object':
-                X[col] = pd.to_numeric(X[col], errors='ignore')
-        # 3) 再次替换无法转的 object：做 LabelEncoder（极少数情况下）
-        obj_cols = [c for c in X.columns if X[c].dtype == 'object']
-        if obj_cols:
-            X[obj_cols] = text_to_int(X[obj_cols])
-        # 4) NaN 填 0
-        X = X.fillna(0)
-        return X
-
-    def _clean_dataset(self, df: pd.DataFrame):
-        # 列名归一
-        df, normcols = self._normalize_colnames(df)
-        # 定位标签列
-        label_col = self._find_label_col(df)
-
-        # 丢弃明显无用或标识的列
-        drop_cols = [c for c in df.columns if c in CICIDS_DROP_COLS]
-        # 丢弃像 "flowid" 这种归一后名字匹配到的列
-        drop_cols += [c for c in df.columns
-                      if c.strip().lower().replace('/','').replace('-','').replace(' ','') in CICIDS_DROP_COLS]
-        drop_cols = list(set(drop_cols) - {label_col})
-        X = df.drop(columns=drop_cols + [label_col])
-        y_raw = df[label_col].astype(str).values
-
-        # 规范数值
-        X = self._clean_numeric(X)
-        # 归一化到 [0,1]
-        X = data_scaler(X)
-
-        # 五类标签
-        y = get_labels(y_raw)
-        classes = ['Normal','Dos','U2R','R2L','Probing']
-        return X, y, classes
-
-    # ---------- 构建/切分 ----------
-    def _build_datasets(self):
-        df = self._read_all_csvs()
-        X, y, classes = self._clean_dataset(df)
-        vals, counts = np.unique(y, return_counts=True)
-        print("Label distribution (0..4=Normal,Dos,U2R,R2L,Probing):", dict(zip(vals, counts)))
-        # 分设备策略（简单且常用）：设备0仅部分Normal；其余设备 = Normal + 某一攻击大类（CICIDS 有足量样本）
-        attacks = [1,2,3,4]  # Dos,U2R,R2L,Probing
-        for dev in range(self.n_devices):
-            if dev == 0:
-                idx = np.where(y == 0)[0]
-                idx = sk_shuffle(idx, random_state=42)
-                take = int(0.2 * len(idx))
-                indices = idx[:take]
-            else:
-                cls = attacks[(dev-1) % len(attacks)]
-                idx_n = np.where(y == 0)[0]
-                idx_a = np.where(y == cls)[0]
-                idx_n = sk_shuffle(idx_n, random_state=42)[:min(len(idx_n)//(self.n_devices-1), len(idx_n))]
-                idx_a = sk_shuffle(idx_a, random_state=42)[:len(idx_n)]
-                indices = np.concatenate([idx_n, idx_a])
-            Xd = X.iloc[indices].reset_index(drop=True)
-            yd = y[indices]
-            with open(self._ds_fp(dev), 'wb') as f:
-                pickle.dump({'dataset': Xd, 'labels': yd, 'classes': ['Normal','Dos','U2R','R2L','Probing']}, f)
-            os.makedirs(self._dev_dir(dev), exist_ok=True)
-            self._create_splits(dev)
-
-    def _create_splits(self, dev):
-        with open(self._ds_fp(dev), 'rb') as f:
-            a = pickle.load(f)
-        df, labels, classes = a['dataset'], np.asarray(a['labels'], dtype=np.int64), a['classes']
-        ratios = {'train':0.8, 'val':0.1, 'test':0.1}
-        idx = {k: [] for k in ratios}
-        rng = 42 + dev
-        for c in np.unique(labels):
-            ic = np.where(labels == c)[0]
-            ic = sk_shuffle(ic, random_state=rng)
-            n = len(ic); n_tr = int(ratios['train']*n); n_val = int(ratios['val']*n)
-            idx['train'].extend(ic[:n_tr]); idx['val'].extend(ic[n_tr:n_tr+n_val]); idx['test'].extend(ic[n_tr+n_val:])
-        for m in ratios:
-            part = df.iloc[idx[m]].reset_index(drop=True)
-            lab  = labels[idx[m]]
-            with open(self._split_fp(dev, m), 'wb') as f:
-                pickle.dump({'dataset': part, 'labels': lab, 'classes': classes}, f)
-
-    def _load_split_with_self_heal(self, dev, mode):
-        fp = self._split_fp(dev, mode)
-        with open(fp, 'rb') as f:
-            a = pickle.load(f)
-        lab = np.asarray(a['labels'])
-        if lab.min() < 0 or lab.max() >= EXPECTED_NUM_CLASSES:
-            print("[dataset_cicids] 标签越界，重建缓存...")
-            shutil.rmtree(self.base, ignore_errors=True)
-            os.makedirs(self.base, exist_ok=True)
-            self._build_datasets()
-            with open(fp, 'rb') as f2: a = pickle.load(f2)
-            lab = np.asarray(a['labels'])
-            if lab.min() < 0 or lab.max() >= EXPECTED_NUM_CLASSES:
-                raise RuntimeError("标签仍越界，请检查原始 CSV 的标签内容。")
-        return a
-
-    # ---------- Dataset 接口 ----------
     def __len__(self): return len(self.labels)
-    def __getitem__(self, idx):
-        x = self.data.iloc[idx].to_numpy(dtype=np.float32)
-        y = int(self.labels[idx])
-        return torch.from_numpy(x), torch.tensor(y, dtype=torch.long)
+    def __getitem__(self, i): return self.X[i], int(self.labels[i])

@@ -1,119 +1,91 @@
-# train_func.py
 import torch
 import torch.nn as nn
-from torch.nn import functional as F
+from sklearn.metrics import precision_score, recall_score, f1_score
 from tqdm import tqdm
-from sklearn.metrics import confusion_matrix, precision_score, recall_score, f1_score
 
-def train_model(data_load, test_data_loader, epochs, optimizer, criterion, model, tmp=False, diff=False,
-                device=torch.device("cpu")):
-    training_loss, training_accuracy, testing_loss, testing_accuracy = [], [], [], []
-    training_precision, training_recall, training_f1 = [], [], []
-    testing_precision, testing_recall, testing_f1 = [], [], []
-    tloss_previous = 10
+def train_one_client(train_loader, val_loader, epochs, model, device,
+                     lr=1e-3, wd=1e-2, class_weight=None, show_pbar=True):
+    model.to(device).train()
+    ce = nn.CrossEntropyLoss(weight=class_weight)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
+    best = float('inf')
 
-    model.train()
-    model.to(device)
-
-    for _ in range(epochs):
+    for ep in range(epochs):
         model.train()
-        pred_cf, y_train = [], []
-        csamp, closs = 0, 0
-
-        for data, labels in tqdm(data_load):
-            data = data.to(device=device, dtype=torch.float)
-            labels = labels.to(device=device, dtype=torch.long)
-            y_train.extend(labels.cpu().numpy())
-            optimizer.zero_grad()
-            preds = model(data)
-            _, pred = torch.max(preds, dim=1)
-            pred_cf.extend(pred.cpu().numpy())
-            csamp += pred.eq(labels).sum().item()
-            loss = criterion(preds, labels)
-            closs += loss.item()
-            loss.backward()
-            optimizer.step()
-
-        tloss, tacc, predictions_cf, y_test, test_precision, test_recall, test_f1 = test(
-            test_data_loader, criterion, model, device, tmp, diff)
-
-        if tloss < tloss_previous:
-            cf_test = confusion_matrix(y_test, predictions_cf)
-            cf_train = confusion_matrix(y_train, pred_cf)
-        tloss_previous = tloss
-
-        testing_accuracy.append(tacc)
-        training_accuracy.append(csamp / len(data_load.dataset))
-        testing_loss.append(tloss)
-        training_loss.append(closs / max(1,len(data_load)))
-
-        train_precision = precision_score(y_train, pred_cf, average='weighted', zero_division=1)
-        train_recall    = recall_score(y_train, pred_cf, average='weighted', zero_division=1)
-        train_f1        = f1_score(y_train, pred_cf, average='weighted', zero_division=1)
-        training_precision.append(train_precision)
-        training_recall.append(train_recall)
-        training_f1.append(train_f1)
-
-        testing_precision.append(test_precision)
-        testing_recall.append(test_recall)
-        testing_f1.append(test_f1)
-
-    history = {
-        'training_loss': training_loss,
-        'training_accuracy': training_accuracy,
-        'validation_loss': testing_loss,
-        'validation_accuracy': testing_accuracy,
-        'training_precision': training_precision,
-        'training_recall': training_recall,
-        'training_f1': training_f1,
-        'validation_precision': testing_precision,
-        'validation_recall': testing_recall,
-        'validation_f1': testing_f1,
-        'cf_test': cf_test, 'cf_train': cf_train
-    }
-    return history
-
-def test(data_load, criterion, model, device, tmp, diff):
-    predictions_cf, y_test = [], []
-    model.eval()
-    csamp, closs = 0, 0
-    with torch.no_grad():
-        for data, labels in tqdm(data_load):
-            y_test.extend(labels.cpu().numpy())
-            data = data.to(device=device, dtype=torch.float)
-            labels = labels.to(device=device, dtype=torch.long)
-            preds = model(data)
-            _, pred = torch.max(preds, dim=1)
-            predictions_cf.extend(pred.cpu().numpy())
-            csamp += pred.eq(labels).sum().item()
-            loss = criterion(preds, labels)
-            closs += loss.item()
-
-    avg_loss = closs / max(1,len(data_load))
-    acc = csamp / len(data_load.dataset)
-
-    # 计算测试集精确率/召回率/F1
-    test_precision = precision_score(y_test, predictions_cf, average='weighted', zero_division=1)
-    test_recall    = recall_score(y_test, predictions_cf, average='weighted', zero_division=1)
-    test_f1        = f1_score(y_test, predictions_cf, average='weighted', zero_division=1)
-    return avg_loss, acc, predictions_cf, y_test, test_precision, test_recall, test_f1
-
-# 新增：用于 LDP-FedCAW 本地计算每类损失
-def compute_per_class_losses(model, val_loader, device):
-    model.eval()
-    criterion = nn.CrossEntropyLoss(reduction='none')
-    losses_per_class = {}
-    counts_per_class = {}
-    with torch.no_grad():
-        for X, y in val_loader:
+        it = tqdm(train_loader, desc=f"Train ep {ep+1}/{epochs}", leave=False) if show_pbar else train_loader
+        for X, y in it:
             X = X.to(device=device, dtype=torch.float)
             y = y.to(device=device, dtype=torch.long)
-            logits = model(X)
-            losses = criterion(logits, y)  # (B,)
-            for li, yi in zip(losses.cpu().numpy(), y.cpu().numpy()):
-                c = int(yi)
-                counts_per_class[c] = counts_per_class.get(c, 0) + 1
-                losses_per_class[c] = losses_per_class.get(c, 0.0) + float(li)
-    for c in losses_per_class.keys():
-        losses_per_class[c] /= max(1, counts_per_class[c])
-    return losses_per_class, counts_per_class
+            loss = ce(model(X), y)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+
+        # 简单验证（按 loss 记录最佳，不打印）
+        model.eval()
+        tot, n = 0.0, 0
+        with torch.no_grad():
+            for X, y in val_loader:
+                X = X.to(device=device, dtype=torch.float)
+                y = y.to(device=device, dtype=torch.long)
+                loss = ce(model(X), y)
+                tot += float(loss.item()) * y.size(0)
+                n += y.size(0)
+        val_loss = tot / max(1, n)
+        best = min(best, val_loss)
+
+    return best
+
+@torch.no_grad()
+def test(loader, model, device):
+    model.eval()
+    ce = nn.CrossEntropyLoss()
+    tot, n = 0.0, 0
+    y_true, y_pred = [], []
+    for X, y in loader:
+        X = X.to(device=device, dtype=torch.float)
+        y = y.to(device=device, dtype=torch.long)
+        logits = model(X)
+        loss = ce(logits, y)
+        tot += float(loss.item()) * y.size(0); n += y.size(0)
+        y_pred.extend(logits.argmax(dim=1).cpu().tolist())
+        y_true.extend(y.cpu().tolist())
+
+    if len(y_true) == 0:
+        return 0.0, 0.0, 0.0, 0.0
+
+    import numpy as np
+    y_true = np.array(y_true, int); y_pred = np.array(y_pred, int)
+    acc  = float((y_true == y_pred).mean())
+    prec = precision_score(y_true, y_pred, average='weighted', zero_division=1)
+    rec  = recall_score(   y_true, y_pred, average='weighted', zero_division=1)
+    f1   = f1_score(      y_true, y_pred, average='weighted', zero_division=1)
+    return tot / max(1, n), acc, prec, rec, f1
+
+@torch.no_grad()
+def compute_per_class_losses(model, loader, device):
+    """
+    返回 {class_id: CE均值}, total_CE；供 CAW 估计 s_k（Binary: 只会用到类1）。
+    *不打印* 任何日志。
+    """
+    model.eval()
+    ce_none = nn.CrossEntropyLoss(reduction='none')
+    per_sum, per_cnt = {}, {}
+    tot_sum, tot_cnt = 0.0, 0
+    for X, y in loader:
+        X = X.to(device=device, dtype=torch.float)
+        y = y.to(device=device, dtype=torch.long)
+        logits = model(X)
+        loss_vec = ce_none(logits, y)  # (B,)
+        for c in [0, 1]:
+            m = (y == c)
+            if m.any():
+                s = float(loss_vec[m].sum().item())
+                n = int(m.sum().item())
+                per_sum[c] = per_sum.get(c, 0.0) + s
+                per_cnt[c] = per_cnt.get(c, 0) + n
+        tot_sum += float(loss_vec.sum().item())
+        tot_cnt += int(y.numel())
+    per_cls = {c: (per_sum[c] / max(1, per_cnt[c])) for c in per_sum.keys()}
+    total = tot_sum / max(1, tot_cnt)
+    return per_cls, total
