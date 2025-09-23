@@ -1,3 +1,4 @@
+# dataloader_cicids.py
 import os, json, glob
 import numpy as np
 import pandas as pd
@@ -115,13 +116,14 @@ def _split_8_1_1(indices, seed):
     return {'train':arr[:n_tr].tolist(), 'val':arr[n_tr:n_tr+n_va].tolist(), 'test':arr[n_tr+n_va:].tolist()}
 
 def _repair_each_split_min2(y, split_idx_dict, min_per_class=10):
+    # 确保每个 split 的正/负类都 >= min_per_class
     for split in ['train','val','test']:
         idx = split_idx_dict[split]
         ys  = y[idx] if len(idx)>0 else np.array([], dtype=int)
         for c in [0,1]:
             need = max(0, min_per_class - int(np.sum(ys==c)))
             if need>0:
-                # 从其它 split 借；不够再重复采样少量
+                # 从其它 split 借，不够再少量重复
                 others = []
                 for sp2 in ['train','val','test']:
                     if sp2==split: continue
@@ -133,7 +135,7 @@ def _repair_each_split_min2(y, split_idx_dict, min_per_class=10):
                     if need<=0: break
                 idx.extend(others)
                 if need>0 and len(others)>0:
-                    rep = np.random.choice(others, size=need, replace=True).tolist()
+                    rep = np.random.RandomState(42).choice(others, size=need, replace=True).tolist()
                     idx.extend(rep)
         split_idx_dict[split] = idx
 
@@ -155,6 +157,7 @@ class dataset_cicids(Dataset):
         data = load_all_csvs(self.dataset_loc, quiet=quiet)
         X_all, y_all = data['X'], data['y']
 
+        # 生成/读取分区方案（包含 train/val/test）
         plan_path = os.path.join(self.dataset_loc, f'partition_bin2_D{n_devices}_a{alpha}_s{seed}.json')
         if os.path.exists(plan_path):
             with open(plan_path,'r') as f: plan = json.load(f)
@@ -167,12 +170,10 @@ class dataset_cicids(Dataset):
                 splits[str(d)] = sdict
             plan = {'splits':splits, 'meta':{'n_devices':n_devices,'alpha':alpha,'seed':seed}}
             with open(plan_path,'w') as f: json.dump(plan, f)
-            # quiet 模式不打印
 
         idxs = plan['splits'][str(self.device_id)][self.split]
         self.X = torch.from_numpy(X_all[idxs])
         self.labels = y_all[idxs].tolist()
-        # quiet 模式不打印 present/total
 
     def __len__(self): return len(self.labels)
     def __getitem__(self, i): return self.X[i], int(self.labels[i])

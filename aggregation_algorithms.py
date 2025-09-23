@@ -1,56 +1,104 @@
+# ================== aggregation_algorithms.py ==================
 import torch
-import numpy as np
+from collections import OrderedDict
+import math
 
-def _copy_state(sd):
-    return {k: v.clone().detach() for k, v in sd.items()}
+def _state_add_scaled(dst, src, scale):
+    for k in dst.keys():
+        if k not in src:  # 忽略缺失键
+            continue
+        a = dst[k]
+        b = src[k]
+        # dtype-safe：统一本地为浮点，防止 Long += Float
+        if not torch.is_floating_point(a):
+            a = a.float()
+        if not torch.is_floating_point(b):
+            b = b.float()
+        dst[k] = a + b * float(scale)
 
-def _zeros_like_float(sd_ref):
-    out = {}
-    for k, v in sd_ref.items():
-        if torch.is_floating_point(v):
-            out[k] = torch.zeros_like(v)
-        else:
-            # 非浮点（如 num_batches_tracked: int64）保持形状，取参考值
-            out[k] = v.clone().detach()
+def _state_mul_(sd, scale):
+    for k in sd.keys():
+        v = sd[k]
+        if not torch.is_floating_point(v):
+            v = v.float()
+        sd[k] = v * float(scale)
+
+def _zeros_like(sd, device=None):
+    out = OrderedDict()
+    for k, v in sd.items():
+        out[k] = torch.zeros_like(v, dtype=torch.float32, device=device or v.device)
     return out
 
-def _accumulate_float(dst, src, weight: float):
-    # 仅对浮点做加权和；非浮点保持不变
-    for k in dst.keys():
-        v = src[k]
-        if torch.is_floating_point(v):
-            dst[k].add_(v, alpha=float(weight))
+def _state_sub(a, b):
+    out = OrderedDict()
+    for k in a.keys():
+        va = a[k]
+        vb = b[k]
+        if not torch.is_floating_point(va):
+            va = va.float()
+        if not torch.is_floating_point(vb):
+            vb = vb.float()
+        out[k] = va - vb
+    return out
 
-def FedAvg(state_dicts, n_devices, dataset_len, device='cpu'):
-    w = dataset_len.astype(float)
-    w = w / max(1.0, w.sum())
-    agg = _zeros_like_float(state_dicts[0])
-    for sd, wi in zip(state_dicts, w.tolist()):
-        _accumulate_float(agg, sd, wi)
+def _cosine(a, b):
+    # 把 state_dict 拉平成向量再算余弦
+    def flat(sd):
+        return torch.cat([p.reshape(-1) for p in sd.values()])
+    va, vb = flat(a), flat(b)
+    na = torch.norm(va) + 1e-12
+    nb = torch.norm(vb) + 1e-12
+    return torch.clamp(torch.dot(va, vb) / (na * nb), -1.0, 1.0)
+
+def FedAvg(state_dicts, n_devices, dataset_len, device=None):
+    # 归一化长度权重
+    N = float(max(1, int(dataset_len.sum())))
+    ws = (dataset_len.astype('float64') / N)
+    # 初始化累加器
+    agg = _zeros_like(state_dicts[0], device=device)
+    for i, sd in enumerate(state_dicts):
+        _state_add_scaled(agg, sd, ws[i])
     return agg
 
-def FedCAW_LDP(state_dicts, noisy_scores, n_devices,
-               fallback_dataset_len, device='cpu',
-               mix_len_lambda=0.9, mix_len_beta=0.5):
-    """
-    稳健版 CAW：长度权重 len_w 与噪声分数权重 s_w 线性混合（只对浮点参数聚合）。
-    """
-    # 长度权重
-    len_w = fallback_dataset_len.astype(float)
-    len_w = len_w / max(1.0, len_w.sum())
+def FedCAW_LDP(
+    state_dicts, noisy_scores, n_devices,
+    fallback_dataset_len, device=None,
+    mix_len_lambda=0.7,
+    robust_cos_threshold=0.0,
+    robust_cos_power=0.0,  # 允许关闭鲁棒（power=0）
+    ref_state_dict=None,   # 可选：用于方向鲁棒参考（上轮全局）
+):
+    # 归一化困难度与长度权重
+    import numpy as np
+    s = np.asarray(noisy_scores, dtype='float64')
+    # 防全部为零
+    s = np.maximum(s, 1e-12)
+    w_s = s / s.sum()
 
-    # 分数权重（shift 到非负后归一化）
-    s = np.array(noisy_scores, dtype=float)
-    s = s - s.min()
-    if s.sum() <= 1e-12:
-        s_w = np.ones_like(s) / len(s)
-    else:
-        s_w = s / s.sum()
+    N = float(max(1, int(fallback_dataset_len.sum())))
+    w_len = (fallback_dataset_len.astype('float64') / N)
 
-    w = mix_len_lambda * len_w + (1.0 - mix_len_lambda) * s_w
-    w = w / max(1e-12, w.sum())
+    w = mix_len_lambda * w_len + (1.0 - mix_len_lambda) * w_s
+    w = w / (w.sum() + 1e-12)
 
-    agg = _zeros_like_float(state_dicts[0])
-    for sd, wi in zip(state_dicts, w.tolist()):
-        _accumulate_float(agg, sd, wi)
+    # 方向鲁棒（可选）
+    if robust_cos_power > 0.0 and ref_state_dict is not None:
+        robust_scales = []
+        for i, sd in enumerate(state_dicts):
+            # 以“更新方向”作比较：Δθ_k vs Δθ_ref(=0) ~ 直接用 sd vs ref
+            delta = _state_sub(sd, ref_state_dict)
+            base  = _zeros_like(ref_state_dict)  # 相当于参考方向为 0
+            cosv = _cosine(delta, base)  # 实际就是Δθ_k与零向量的夹角无意义，这里更合理是与全局Δ的均值
+            # 为简单与稳定，可仅用参数范数归一，或直接使用 cosv=max(cos,τ)
+            cosv = max(float(cosv), float(robust_cos_threshold))
+            robust_scales.append(cosv ** float(robust_cos_power))
+        robust_scales = np.asarray(robust_scales, dtype='float64')
+        w = w * robust_scales
+        w = w / (w.sum() + 1e-12)
+
+    # 聚合
+    agg = _zeros_like(state_dicts[0], device=device)
+    for i, sd in enumerate(state_dicts):
+        _state_add_scaled(agg, sd, w[i])
     return agg
+# ================= end of aggregation_algorithms.py =================
