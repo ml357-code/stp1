@@ -26,8 +26,8 @@ p.add_argument('--n_devices', type=int, default=11)
 p.add_argument('--algo', type=str, default='FedAvg', choices=['FedAvg','FedCAW_LDP'])
 p.add_argument('--device', type=int, default=0)
 
-p.add_argument('--n_rounds', type=int, default=5)
-p.add_argument('--epochs', type=int, default=2)
+p.add_argument('--n_rounds', type=int, default=10)
+p.add_argument('--epochs', type=int, default=5)
 p.add_argument('--batch_size', type=int, default=512)
 p.add_argument('--lr', type=float, default=1e-3)
 p.add_argument('--weight_decay', type=float, default=1e-2)
@@ -67,12 +67,12 @@ p.add_argument('--variance_gate_min_active', type=float, default=0.5)  # 中性/
 
 # 输出/保存
 p.add_argument('--quiet_loader', type=str, default='True')
-p.add_argument('--tb_path', type=str, default='tensorboard_FedAvg_ldp_epsilon50/')
-p.add_argument('--weight_path', type=str, default='weights_FedAvg_ldp_epsilon50/')
+p.add_argument('--tb_path', type=str, default='tensorboard_FedAvg_ldp_20/')
+p.add_argument('--weight_path', type=str, default='weights/')
 p.add_argument('--eval_global_once', type=str, default='True')
 # 早停与最佳
 p.add_argument('--early_stop_on_tpr', type=str, default='True')
-p.add_argument('--early_patience', type=int, default=3)
+p.add_argument('--early_patience', type=int, default=2)
 p.add_argument('--fpr_target', type=float, default=0.01)
 p.add_argument('--best_ckpt_name', type=str, default='global_model_best.pt')
 
