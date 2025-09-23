@@ -11,7 +11,7 @@ from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 from sklearn.metrics import roc_auc_score, average_precision_score, roc_curve
 
-from dataloader_cicids import dataset_cicids
+from dataloader.dataloader_cicids import dataset_cicids
 from SEBlockmodel import seblockmodel
 from train_func import (
     train_one_client, test,
@@ -23,7 +23,7 @@ from aggregation_algorithms import FedAvg, FedCAW_LDP
 p = argparse.ArgumentParser()
 p.add_argument('--dataset_dir', type=str, default='MachineLearningCVE')
 p.add_argument('--n_devices', type=int, default=11)
-p.add_argument('--algo', type=str, default='FedCAW_LDP', choices=['FedAvg','FedCAW_LDP'])
+p.add_argument('--algo', type=str, default='FedAvg', choices=['FedAvg','FedCAW_LDP'])
 p.add_argument('--device', type=int, default=0)
 
 p.add_argument('--n_rounds', type=int, default=5)
@@ -54,9 +54,9 @@ p.add_argument('--caw_after_noise_clip', type=str, default='True')
 p.add_argument('--caw_ema_alpha', type=float, default=0.8)  # 1=全历史，0=全当轮；设置<0或>1视为关闭EMA
 
 # 4) FedAvg 预热 + λ 退火
-p.add_argument('--caw_warmup_rounds', type=int, default=2)   # 前若干轮强制 FedAvg
-p.add_argument('--lambda_start', type=float, default=0.8)    # 退火起点
-p.add_argument('--lambda_end', type=float, default=0.6)      # 退火终点（更偏困难端）
+p.add_argument('--caw_warmup_rounds', type=int, default=0)   # 前若干轮强制 FedAvg
+p.add_argument('--lambda_start', type=float, default=0.7)    # 退火起点
+p.add_argument('--lambda_end', type=float, default=0.7)      # 退火终点（更偏困难端）
 
 # 5) 鲁棒抑制：通过 robust_enable 控制（True 开启；默认 False）
 #    若关闭则传递 robust_cos_power=0 到聚合函数
@@ -67,12 +67,12 @@ p.add_argument('--variance_gate_min_active', type=float, default=0.5)  # 中性/
 
 # 输出/保存
 p.add_argument('--quiet_loader', type=str, default='True')
-p.add_argument('--tb_path', type=str, default='tensorboard/')
-p.add_argument('--weight_path', type=str, default='weights/')
+p.add_argument('--tb_path', type=str, default='tensorboard_FedAvg_ldp_epsilon50/')
+p.add_argument('--weight_path', type=str, default='weights_FedAvg_ldp_epsilon50/')
 p.add_argument('--eval_global_once', type=str, default='True')
 # 早停与最佳
 p.add_argument('--early_stop_on_tpr', type=str, default='True')
-p.add_argument('--early_patience', type=int, default=2)
+p.add_argument('--early_patience', type=int, default=3)
 p.add_argument('--fpr_target', type=float, default=0.01)
 p.add_argument('--best_ckpt_name', type=str, default='global_model_best.pt')
 

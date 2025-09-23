@@ -5,15 +5,16 @@ import math
 
 def _state_add_scaled(dst, src, scale):
     for k in dst.keys():
-        if k not in src:  # 忽略缺失键
+        if k not in src:
             continue
         a = dst[k]
         b = src[k]
-        # dtype-safe：统一本地为浮点，防止 Long += Float
-        if not torch.is_floating_point(a):
-            a = a.float()
-        if not torch.is_floating_point(b):
-            b = b.float()
+        # dtype-safe
+        if not torch.is_floating_point(a): a = a.float()
+        if not torch.is_floating_point(b): b = b.float()
+        # ▶ 关键：设备对齐 ◀
+        if b.device != a.device:
+            b = b.to(a.device, non_blocking=True)
         dst[k] = a + b * float(scale)
 
 def _state_mul_(sd, scale):
@@ -32,12 +33,12 @@ def _zeros_like(sd, device=None):
 def _state_sub(a, b):
     out = OrderedDict()
     for k in a.keys():
-        va = a[k]
-        vb = b[k]
-        if not torch.is_floating_point(va):
-            va = va.float()
-        if not torch.is_floating_point(vb):
-            vb = vb.float()
+        va = a[k]; vb = b[k]
+        if not torch.is_floating_point(va): va = va.float()
+        if not torch.is_floating_point(vb): vb = vb.float()
+        # ▶ 关键：设备对齐 ◀
+        if vb.device != va.device:
+            vb = vb.to(va.device, non_blocking=True)
         out[k] = va - vb
     return out
 
